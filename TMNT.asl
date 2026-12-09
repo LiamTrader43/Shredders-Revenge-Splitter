@@ -2,20 +2,24 @@
 //
 // Timing as speedrun.com's rules have it: the timer starts the moment a player gets control in Episode 1, and the run
 // ends when the final boss's health bar is completely drained. Splits after every episode: the moment the screen has
-// fully faded to black after its clear screen, before its ending cutscene. Works in Arcade and Story, solo and co-op. No timer offset needed (the old "14 s after hold to skip" offset is the manual way of doing
-// the same start).
+// fully faded to black after its clear screen, before its ending cutscene (or, a setting, when its boss's health bar is
+// drained). Works in Arcade and Story, solo and co-op. No timer offset needed (the old "14 s after hold to skip" offset is
+// the manual way of doing the same start).
 //
 // How it finds the game's memory: TMNT.exe is a .NET program, so its objects aren't at fixed offsets from TMNT.exe.
 // Instead the script searches the game's compiled code for three byte patterns (signatures) that contain the
 // addresses of the game's global objects (the context manager, the active scene, the game info), checks each one
 // against the others, and follows fields from there. The game only compiles that code once a stage starts, so the
 // search runs (four times a second) until it's found; the addresses then hold for as long as the game runs.
+// If an episode has been running a while and they still aren't found, a message says so.
 
 state("TMNT") {}
 
 startup
 {
 	settings.Add("splits", true, "Split after each episode (the screen fully black after its clear screen)");
+	settings.Add("boss", false, "Split when the boss's health reaches 0, instead of at the fade to black");
+	settings.SetToolTip("boss", "When its health bar is empty. Two bosses: when both are. Mid-bosses don't split. Episode 16 has its own setting below.");
 	// (the game's own titles: lvlEpisodeName01-16)
 	string[] episodes = {
 		"Jaw-Breaking News!", "Big Apple, 3 PM", "Mutants Over Broadway!", "Rumble in the Zoo", "King of the Spill",
@@ -28,11 +32,32 @@ startup
 	settings.Add("end_boss", true, "End when Super Shredder's health bar is drained (the leaderboard's end)");
 	settings.SetToolTip("end_boss", "Off: the last split is Episode 16's fade to black after its clear screen instead.");
 	settings.Add("il", false, "Individual episode mode");
-	settings.SetToolTip("il", "Start on gaining control in any episode; its fade to black after the clear screen (or the final boss) ends it.");
+	settings.SetToolTip("il", "Start on gaining control in any episode; its split (the fade to black, or the boss's health) ends it.");
 	settings.Add("reset_menu", true, "Reset when you return to the main menu (during a run)");
 	settings.Add("igt", false, "Game time = the game's own stage timer");
 	settings.SetToolTip("igt", "Compare against Game Time to see it. The leaderboards are real time, this is for reference.");
 	settings.Add("debug", false, "Debug messages (DebugView)");
+
+	// Each episode's bosses, by their health bars' names: all of them drained is its boss split, and Episode 16's the run's
+	// end. (The mid-bosses aren't here: General Traag in 13, Krang in 15, the Statue of Tyranny in 16.)
+	vars.Bosses = new Dictionary<int, string[]> {
+		{ 1, new[] { "mnuBebopName" } },
+		{ 2, new[] { "mnuRocksteadyName" } },
+		{ 3, new[] { "mnuTurtleTenderizerName" } },
+		{ 4, new[] { "mnuDirtbagName", "mnuGroundchuckName" } },
+		{ 5, new[] { "mnuRatKingName" } },
+		{ 6, new[] { "mnuTempestraName" } },
+		{ 7, new[] { "mnuBebopName", "mnuRocksteadyName" } },
+		{ 8, new[] { "mnuWingnutName" } },
+		{ 9, new[] { "mnuLeatherheadName" } },
+		{ 10, new[] { "mnuMetalHeadName" } },
+		{ 11, new[] { "mnuCaptainZoraxName" } },
+		{ 12, new[] { "mnuBaxterStockmanName" } },
+		{ 13, new[] { "mnuChromeDomeName" } },
+		{ 14, new[] { "mnuSlashName" } },
+		{ 15, new[] { "mnuShredderName" } },
+		{ 16, new[] { "mnuSuperShredderName" } },
+	};
 
 	// ---- The game's memory: field offsets (64-bit .NET Framework layout of the game's classes) ----
 	var o = new Dictionary<string, int> {
@@ -63,13 +88,13 @@ startup
 		{ "loc.id", 0x08 },             // LocID._id (string)
 		{ "gauge.current", 0x1F0 },     // float _currentRatio (what the bar shows)
 		{ "gauge.target", 0x1F8 },      // float _targetRatio
+		{ "gauge.duration", 0x200 },    // float _animationDuration (0.1 s once the boss has been hit)
 		// Player
 		{ "obj.active", 0x1F },         // bool GameObject2d._active
 		{ "actor.fsm", 0x160 },         // FSM Actor2d._fsm
 		{ "fsm.state", 0x10 },          // byte FSM._currentState
-		{ "char.damage", 0x1C8 },       // DamageTaker Character._damageTaker
-		{ "dt.health", 0x10 },          // IHealthStat DamageTaker.HealthStat
-		{ "hs.hp", 0x08 },              // int HealthStat._hp
+		{ "player.info", 0x580 },       // GamePlayerInfo Player._pInfo
+		{ "info.hp", 0x3C },            // int GamePlayerInfo.HP (what a player's health is read from in the game, too)
 		// GameInfo
 		{ "gi.stageData", 0x10 },       // StageData _currentStageData
 		{ "gi.mode", 0x58 },            // GameMode (0 Story, 1 Arcade, 2 Survival)
@@ -82,29 +107,42 @@ startup
 	};
 	vars.O = o;
 
-	// ---- The signatures: in the JIT-compiled code, each holds the 32-bit address of a static field's slot ----
+	// ---- The signatures: in the JIT-compiled code, each holds the address of a static field's slot ----
+	// Two forms of each, the code depending on where Windows puts the game's data:
+	//   [0] below 2 GB: a 32-bit address in the instruction (mov reg, [address]). PCs with bottom-up ASLR turned off.
+	//   [1] anywhere: a 64-bit address loaded first (mov reg, address; mov reg, [reg]). Windows' normal setting.
+	string any4 = " ?? ?? ?? ?? ", any8 = any4 + any4;
 	// Player.HasControl: ContextManager.Singleton (its states 64, 88, 73 make it the game's only match)
-	vars.SigContextManager = new SigScanTarget(4,
-		"48 8B ?? 25 ?? ?? ?? ?? 39 ?? E8 ?? ?? ?? ?? 48 8B D0 48 B9 ?? ?? ?? ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 ?? " +
-		"48 8B 40 ?? 48 85 C0 74 ?? 83 78 08 00 0F 94 C0 0F B6 C0 85 C0 74 ?? 48 8B 86 ?? ?? ?? ?? 0F B6 40 ?? " +
-		"83 F8 40 74 ?? 83 F8 58 74 ?? 83 F8 49");
+	string hasControl = " 39 ?? E8" + any4 + "48 8B D0 48 B9" + any8 + "E8" + any4 + "48 85 C0 74 ?? " +
+		"48 8B 40 ?? 48 85 C0 74 ?? 83 78 08 00 0F 94 C0 0F B6 C0 85 C0 74 ?? 48 8B 86" + any4 + "0F B6 40 ?? " +
+		"83 F8 40 74 ?? 83 F8 58 74 ?? 83 F8 49";
+	vars.SigContextManager = new SigScanTarget[] {
+		new SigScanTarget(4, "48 8B ?? 25" + any4 + hasControl),
+		new SigScanTarget(2, "48 ??" + any8 + "48 8B ??" + hasControl)
+	};
 	// Stage.ShouldUpdateTimeInStage: Scene2d.Active (checked: one of the stage's own rooms)
-	vars.SigActiveScene = new SigScanTarget(8,
-		"48 83 EC 28 48 8B ?? 25 ?? ?? ?? ?? 48 85 ?? 74 ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 33 C0 48 83 C4 28 C3 " +
-		"B8 01 00 00 00 48 83 C4 28 C3");
+	string shouldUpdate = " 48 85 ?? 74 ?? E8" + any4 + "84 C0 74 ?? 33 C0 48 83 C4 28 C3 B8 01 00 00 00 48 83 C4 28 C3";
+	vars.SigActiveScene = new SigScanTarget[] {
+		new SigScanTarget(8, "48 83 EC 28 48 8B ?? 25" + any4 + shouldUpdate),
+		new SigScanTarget(6, "48 83 EC 28 48 ??" + any8 + "48 8B ??" + shouldUpdate)
+	};
 	// GameInfo.Singleton (two other singletons share its shape: checked by its stage data being the stage's)
-	vars.SigGameInfo = new SigScanTarget(9,
-		"56 48 83 EC 20 48 83 3C 25 ?? ?? ?? ?? 00 75 ?? 48 B9 ?? ?? ?? ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B F0 48 8B CE " +
-		"E8 ?? ?? ?? ?? B9 ?? ?? ?? ?? 48 8B D6 E8 ?? ?? ?? ?? 48 8B 14 25 ?? ?? ?? ?? 48 8B C2 48 85 C0 74");
+	string create = " 75 ?? 48 B9" + any8 + "E8" + any4 + "48 8B F0 48 8B CE E8" + any4;
+	vars.SigGameInfo = new SigScanTarget[] {
+		new SigScanTarget(9, "56 48 83 EC 20 48 83 3C 25" + any4 + "00" + create + "B9" + any4 + "48 8B D6 E8" + any4 +
+			"48 8B 14 25" + any4 + "48 8B C2 48 85 C0 74"),
+		new SigScanTarget(7, "56 48 83 EC 20 48 ??" + any8 + "48 83 ?? 00" + create + "48 B9" + any8 + "48 8B D6 E8" + any4 +
+			"48 ??" + any8 + "48 8B ?? 48 8B C2 48 85 C0 74")
+	};
 
 	vars.Debug = false; // (the debug setting: update keeps it, the startup's settings being only its builder)
 	vars.Log = (Action<string>)(text => { if (vars.Debug) print("[TMNT] " + text); });
 	// A stage's context (Stage, by its type's name; "Stage:" when started from the game's entry point setting)
 	vars.IsStage = (Func<string, bool>)(path => path.StartsWith("Paris.Game.System.Stage,") || path.StartsWith("Stage:"));
 
-	// Every match of a signature in the game's JIT-compiled code (its private executable memory), as the static slot
-	// addresses they hold
-	vars.FindSlots = (Func<Process, SigScanTarget, List<IntPtr>>)((proc, target) => {
+	// Every match of a signature (either form) in the game's JIT-compiled code (its private executable memory), as the
+	// static slot addresses they hold
+	vars.FindSlots = (Func<Process, SigScanTarget[], List<IntPtr>>)((proc, forms) => {
 		var found = new List<IntPtr>();
 		foreach (var page in proc.MemoryPages(true)) {
 			if (page.Type != MemPageType.MEM_PRIVATE || page.State != MemPageState.MEM_COMMIT)
@@ -112,17 +150,47 @@ startup
 			if ((page.Protect & (MemPageProtect.PAGE_EXECUTE_READWRITE | MemPageProtect.PAGE_EXECUTE_READ)) == 0)
 				continue;
 			var scanner = new SignatureScanner(proc, page.BaseAddress, (int)page.RegionSize);
-			foreach (IntPtr at in scanner.ScanAll(target)) {
-				int disp = proc.ReadValue<int>(at);
-				if (disp > 0x10000) {
-					var slot = new IntPtr(disp);
-					if (!found.Contains(slot))
-						found.Add(slot);
+			for (int form = 0; form < forms.Length; form++)
+				foreach (IntPtr at in scanner.ScanAll(forms[form])) {
+					long address = form == 0 ? proc.ReadValue<int>(at) : proc.ReadValue<long>(at);
+					if (address > 0x10000 && address < 0x7FFFFFFF0000) {
+						var slot = new IntPtr(address);
+						if (!found.Contains(slot))
+							found.Add(slot);
+					}
 				}
-			}
 		}
 		return found;
 	});
+
+	// ---- The message when the game's data can't be found ----
+	// Whether a stage has been started, told without the signatures: its context's path is a string in the game's
+	// memory (and not before a stage). A .NET string's characters start 12 bytes into an object aligned to 8. This reads
+	// all the game's data (a third of a second or so): on a thread of its own.
+	vars.StageStarted = (Func<Process, bool>)(proc => {
+		byte[] want = System.Text.Encoding.Unicode.GetBytes("Paris.Game.System.Stage, TMNT,");
+		const int chunk = 0x10000, step = chunk - 0x100;
+		foreach (var page in proc.MemoryPages(true)) {
+			if (page.Type != MemPageType.MEM_PRIVATE || page.State != MemPageState.MEM_COMMIT ||
+			    page.Protect != MemPageProtect.PAGE_READWRITE)
+				continue;
+			long size = (long)(ulong)page.RegionSize;
+			for (long from = 0; from < size; from += step) {
+				byte[] data;
+				if (!proc.ReadBytes(new IntPtr(page.BaseAddress.ToInt64() + from), (int)Math.Min(chunk, size - from), out data))
+					continue;
+				for (int i = 4; i + want.Length <= data.Length; i += 8) {
+					int n = 0;
+					while (n < want.Length && data[i + n] == want[n])
+						n++;
+					if (n == want.Length)
+						return true;
+				}
+			}
+		}
+		return false;
+	});
+	vars.ShowMessage = (Action<string>)(text => System.Windows.Forms.MessageBox.Show(text, "TMNT autosplitter", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning));
 }
 
 init
@@ -133,11 +201,17 @@ init
 	vars.SlotGameInfo = IntPtr.Zero;
 	vars.NextScan = DateTime.MinValue;
 	vars.ScanCount = 0;
+	vars.NextCheck = DateTime.Now.AddSeconds(30); // (the message: checked every 30 s until everything's found)
+	vars.StageChecks = 0;      // (checks in a row that saw a stage started)
+	vars.Told = false;         // (the message shown: once per game session)
 	vars.HadControl = false;   // (a player's had control in this stage visit: the start is the first time)
+	vars.FirstControl = false; // (that first time: this tick)
 	vars.Cleared = false;      // (this stage visit's clear screen came: its fade to black is the split)
 	vars.ClearedEpisode = 0;
 	vars.ClearedLast = false;
-	vars.StageKey = IntPtr.Zero;
+	vars.BossHealth = new Dictionary<string, bool>(); // (this stage visit's bosses: whether each has health left)
+	vars.BossesDown = false;   // (all the episode's bosses' bars drained)
+	vars.BossSplit = false;    // (this stage visit split on them: not again at its fade to black)
 	vars.StoryTime = 0.0;      // (game time: story mode's finished stages, the game keeping no total of its own)
 	vars.Ended = false;
 	vars.LastGameTime = 0.0;
@@ -213,6 +287,35 @@ init
 			vars.Log("search " + vars.ScanCount + " took " + watch.ElapsedMilliseconds + " ms");
 	});
 
+	// The message, when a stage has been started for at least 90 s (four checks, longer than its load takes) and what the
+	// splitter needs (or the game time, when it's wanted) still isn't found
+	vars.Check = (Action<bool>)(wantGameTime => {
+		try {
+			vars.StageChecks = vars.StageStarted(game) ? vars.StageChecks + 1 : 0;
+			vars.Log("not found yet; checks that saw a stage: " + vars.StageChecks);
+			bool noSplits = vars.SlotContextManager == IntPtr.Zero || vars.SlotActiveScene == IntPtr.Zero;
+			if (vars.StageChecks >= 4 && !vars.Told && (noSplits || (wantGameTime && vars.SlotGameInfo == IntPtr.Zero))) {
+				vars.Told = true;
+				string missing = (vars.SlotContextManager == IntPtr.Zero ? " ContextManager" : "") +
+				                 (vars.SlotActiveScene == IntPtr.Zero ? " Scene2d" : "") +
+				                 (vars.SlotGameInfo == IntPtr.Zero ? " GameInfo" : "");
+				string versions = "";
+				foreach (var module in game.ModulesWow64Safe())
+					if (module.ModuleName.ToLower() == "tmnt.exe" || module.ModuleName.ToLower() == "clrjit.dll")
+						versions += "\n" + module.ModuleName + " " + module.FileVersionInfo.FileVersion + " (" +
+						            new System.IO.FileInfo(module.FileName).Length + " bytes)";
+				vars.ShowMessage("The autosplitter can't find the game's data, so " +
+					(noSplits ? "it won't start or split" : "its game time won't work") + " until this is fixed.\n\n" +
+					"The usual reasons are a different version of the game from the one the script was made for, or a mod that " +
+					"changes the game's code. Try it without mods first.\n\n" +
+					"If it still happens, send this to whoever gave you the script (Ctrl+C copies it):\n" +
+					"Not found:" + missing + versions);
+			}
+		} catch (Exception e) { // (the game closing)
+			vars.Log("check failed: " + e.Message);
+		}
+	});
+
 	// Whether any player has control (Player.HasControl: active, alive, not in a cutscene (64), sucked into a portal
 	// (88), celebrating (73) or waiting for the game to load (89), the stage not switching rooms)
 	vars.AnyControl = (Func<IntPtr, IntPtr, bool>)((scene, stage) => {
@@ -228,8 +331,8 @@ init
 			IntPtr player = game.ReadPointer(e + (int)vars.O["entry.value"]);
 			if (player == IntPtr.Zero || game.ReadValue<byte>(player + (int)vars.O["obj.active"]) == 0)
 				continue;
-			IntPtr hs = ptr(ptr(player, (int)vars.O["char.damage"]), (int)vars.O["dt.health"]);
-			if (hs == IntPtr.Zero || game.ReadValue<int>(hs + (int)vars.O["hs.hp"]) <= 0)
+			IntPtr info = ptr(player, (int)vars.O["player.info"]);
+			if (info == IntPtr.Zero || game.ReadValue<int>(info + (int)vars.O["info.hp"]) <= 0)
 				continue;
 			byte st = game.ReadValue<byte>(ptr(player, (int)vars.O["actor.fsm"]) + (int)vars.O["fsm.state"]);
 			if (st != 89 && st != 64 && st != 88 && st != 73)
@@ -238,14 +341,23 @@ init
 		return false;
 	});
 
-	// Super Shredder's health bar (its gauge's shown ratio; 1 when there's no such bar)
-	vars.FinalBossBar = (Func<IntPtr, float>)(hud => {
+	// The boss health bars on screen: (the boss's name, what its bar shows: 1 full, 0 empty). An empty one has to be one
+	// that's finished draining, not a wrong read (see update).
+	vars.BossBars = (Func<IntPtr, List<Tuple<string, float>>>)(hud => {
+		var bars = new List<Tuple<string, float>>();
 		foreach (IntPtr g in vars.ListItems(ptr(hud, (int)vars.O["hud.bossGauges"]))) {
 			IntPtr loc = ptr(ptr(g, (int)vars.O["bg.name"]), (int)vars.O["text.loc"]);
-			if (str(ptr(loc, (int)vars.O["loc.id"])) == "mnuSuperShredderName")
-				return game.ReadValue<float>(ptr(g, (int)vars.O["bg.gauge"]) + (int)vars.O["gauge.current"]);
+			string name = str(ptr(loc, (int)vars.O["loc.id"]));
+			IntPtr gauge = ptr(g, (int)vars.O["bg.gauge"]);
+			if (name == "" || gauge == IntPtr.Zero)
+				continue;
+			float shown = game.ReadValue<float>(gauge + (int)vars.O["gauge.current"]);
+			bool drained = shown == 0f && game.ReadValue<float>(gauge + (int)vars.O["gauge.target"]) == 0f &&
+			               game.ReadValue<float>(gauge + (int)vars.O["gauge.duration"]) == 0.1f;
+			if (drained || (shown > 0f && shown <= 1f))
+				bars.Add(Tuple.Create(name, shown));
 		}
-		return 1f;
+		return bars;
 	});
 
 	current.inStage = false;
@@ -254,7 +366,7 @@ init
 	current.lastLevel = false;
 	current.control = false;
 	current.completed = false;
-	current.bossBar = 1f;
+	current.bossesDown = false;
 	current.fade = 0;
 	current.stageTime = 0f;
 	current.arcadeTime = 0f;
@@ -272,18 +384,24 @@ update
 		} catch (Exception e) { // (the game still starting: its memory not readable yet)
 			vars.Log("search failed: " + e.Message);
 		}
+		if (!vars.Told && DateTime.Now >= vars.NextCheck) {
+			vars.NextCheck = DateTime.Now.AddSeconds(30);
+			bool wantGameTime = settings["igt"];
+			System.Threading.Tasks.Task.Run((Action)(() => vars.Check(wantGameTime)));
+		}
 	}
 
-	IntPtr stage = IntPtr.Zero;
+	List<Tuple<string, float>> bars = null;
 	try {
 		var ctx = vars.CurrentContext();
 		IntPtr context = ctx.Item1;
 		current.path = ctx.Item2;
 		IntPtr cmObj = vars.SlotContextManager == IntPtr.Zero ? IntPtr.Zero : game.ReadPointer((IntPtr)vars.SlotContextManager);
 		IntPtr fade = vars.Ptr(cmObj, (int)vars.O["cm.fade"]);
-		current.fade = fade == IntPtr.Zero ? 0 : game.ReadValue<int>(fade + (int)vars.O["fade.state"]);
+		if (fade != IntPtr.Zero)
+			current.fade = game.ReadValue<int>(fade + (int)vars.O["fade.state"]);
 		current.inStage = vars.IsStage(current.path) && context != IntPtr.Zero;
-		stage = current.inStage ? context : IntPtr.Zero;
+		IntPtr stage = current.inStage ? context : IntPtr.Zero;
 		IntPtr stageData = vars.Ptr(stage, (int)vars.O["stage.data"]);
 		current.episode = stageData == IntPtr.Zero ? 0 : game.ReadValue<int>(stageData + (int)vars.O["sd.episode"]);
 		current.lastLevel = stageData != IntPtr.Zero && game.ReadValue<byte>(stageData + (int)vars.O["sd.last"]) != 0;
@@ -291,17 +409,19 @@ update
 		IntPtr hud = vars.Ptr(scene, (int)vars.O["scene.hud"]);
 		current.control = vars.AnyControl(scene, stage);
 		current.completed = hud != IntPtr.Zero && game.ReadValue<byte>(hud + (int)vars.O["hud.completed"]) != 0;
-		current.bossBar = current.lastLevel && hud != IntPtr.Zero ? vars.FinalBossBar(hud) : 1f;
+		bars = vars.BossBars(hud);
 		IntPtr gi = vars.SlotGameInfo == IntPtr.Zero ? IntPtr.Zero : game.ReadPointer((IntPtr)vars.SlotGameInfo);
-		current.mode = gi == IntPtr.Zero ? -1 : game.ReadValue<int>(gi + (int)vars.O["gi.mode"]);
-		current.stageTime = gi == IntPtr.Zero ? 0f : game.ReadValue<float>(gi + (int)vars.O["gi.stageTime"]);
-		current.arcadeTime = gi == IntPtr.Zero ? 0f : game.ReadValue<float>(gi + (int)vars.O["gi.arcadeTime"]);
+		if (gi != IntPtr.Zero) {
+			current.mode = game.ReadValue<int>(gi + (int)vars.O["gi.mode"]);
+			current.stageTime = game.ReadValue<float>(gi + (int)vars.O["gi.stageTime"]);
+			current.arcadeTime = game.ReadValue<float>(gi + (int)vars.O["gi.arcadeTime"]);
+		}
 	} catch (Exception) { // (the game just starting or closing: its memory not readable this tick)
 		return false;
 	}
 
-	// (a read caught mid-move: .NET's garbage collector moves objects while the game loads, and a tick's read can see
-	// one half-moved. Impossible values keep the last good ones.)
+	// (a read caught mid-move: .NET's garbage collector moves the game's objects, mostly while it loads but sometimes in
+	// play, and a few ticks' reads can see them half-moved. Impossible values keep the last good ones.)
 	if (current.fade < 0 || current.fade > 3)
 		current.fade = old.fade;
 	if (current.mode < -1 || current.mode > 2)
@@ -315,18 +435,43 @@ update
 	if (float.IsNaN(current.arcadeTime) || current.arcadeTime < 0 || current.arcadeTime > 360000)
 		current.arcadeTime = old.arcadeTime;
 
-	// (a new stage visit: its first control is a start, its clear still to come. Not on leaving one: the frame its fade
-	// goes black, the game may have switched to the ending cutscene's context already)
-	if (stage != IntPtr.Zero && stage != vars.StageKey) {
-		vars.StageKey = stage;
+	// A new stage visit: its first control is a start, its bosses and its clear still to come. Told by the game's stage timer
+	// starting over while the screen's black or fading in (not by the stage object's address: that can move in play). Not on
+	// the tick the screen goes black, the split's.
+	if (current.stageTime < 1f && old.stageTime < 1f && (current.fade == 2 || (current.fade == 1 && old.fade == 1))) {
 		vars.HadControl = false;
 		vars.Cleared = false;
+		vars.BossHealth = new Dictionary<string, bool>();
+		vars.BossesDown = false;
+		vars.BossSplit = false;
 	}
-	if (current.inStage && current.completed && !vars.Cleared) {
-		vars.Cleared = true;
+	vars.FirstControl = current.control && !vars.HadControl;
+	if (current.control)
+		vars.HadControl = true;
+	// The episode's clear, while the picture's showing: two reads in a row that agree
+	if (current.inStage && current.episode > 0 && current.fade == 0 && current.completed == old.completed &&
+	    current.completed != vars.Cleared) {
+		vars.Cleared = current.completed;
 		vars.ClearedEpisode = current.episode;
 		vars.ClearedLast = current.lastLevel;
+		vars.Log((current.completed ? "cleared: episode " : "not cleared after all: episode ") + current.episode);
 	}
+	// The episode's bosses: a bar is drained once it's been seen with health, then empty (a new boss's bar can still show the
+	// last one's empty one for an instant). Each is remembered, a second boss's bar taking a drained one's place.
+	var health = (Dictionary<string, bool>)vars.BossHealth;
+	foreach (var bar in bars) {
+		bool some = bar.Item2 > 0f;
+		if (health.ContainsKey(bar.Item1) ? health[bar.Item1] != some : some) {
+			health[bar.Item1] = some;
+			vars.Log("boss " + bar.Item1 + (some ? " has health" : " drained") + " (stage time " + current.stageTime + ")");
+		}
+	}
+	var bosses = (Dictionary<int, string[]>)vars.Bosses;
+	int episode = current.episode;
+	if (current.inStage && bosses.ContainsKey(episode))
+		vars.BossesDown = bosses[episode].All(name => health.ContainsKey(name) && !health[name]);
+	current.bossesDown = vars.BossesDown;
+
 	if (current.path != old.path)
 		vars.Log("context " + current.path + " episode " + current.episode);
 	if (current.fade != old.fade)
@@ -341,10 +486,7 @@ update
 
 start
 {
-	bool first = current.control && !vars.HadControl;
-	if (current.control)
-		vars.HadControl = true;
-	if (!first)
+	if (!vars.FirstControl)
 		return false;
 	if (settings["il"] || current.episode == 1) {
 		vars.Ended = false;
@@ -360,14 +502,18 @@ split
 {
 	if (vars.Ended)
 		return false;
-	// The end: Super Shredder's bar drained
-	if (settings["end_boss"] && current.lastLevel && current.bossBar <= 0f && old.bossBar > 0f) {
-		vars.Ended = true;
-		vars.Log("end: final boss bar drained");
-		return true;
+	// The bosses' health bars drained: Episode 16's is the run's end, the others' their splits when that's the setting
+	if (current.bossesDown && !old.bossesDown && !vars.BossSplit && settings[current.lastLevel ? "end_boss" : "boss"]) {
+		vars.BossSplit = true;
+		vars.Log("boss down: episode " + current.episode);
+		if (current.lastLevel || settings["il"]) {
+			vars.Ended = true;
+			return true;
+		}
+		return settings["ep" + current.episode];
 	}
 	// After an episode: the screen fully black after its clear screen (the last one's only when the run doesn't end on
-	// the boss)
+	// the boss; the others' not when the boss was their split)
 	if (vars.Cleared && current.fade == 1 && old.fade != 1) {
 		vars.Cleared = false;
 		vars.Log("fade to black after episode " + vars.ClearedEpisode);
@@ -377,6 +523,8 @@ split
 			vars.Ended = true;
 			return true;
 		}
+		if (vars.BossSplit)
+			return false;
 		if (settings["il"]) {
 			vars.Ended = true;
 			return true;
